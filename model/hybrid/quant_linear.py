@@ -23,6 +23,8 @@ UINT6_MAX  = 63
 E4M3_MAX      = 448.0
 E4M3_MIN_EXP  = -6
 E4M3_MANTISSA = 3
+# 活性化のテンソルのスケールを追う移動平均の減衰率 (quaver の RangeScaler の標準と同じ)
+ACT_MOMENTUM = 0.95
 
 
 
@@ -34,15 +36,17 @@ class QuantLinear(nn.Linear):
     #? signed が true の codebook は、words / 2 個のパターンとその符号反転を選べる (s4k4 は block 4、words 4、signed)。false は words 個のパターンから選ぶだけ (BTC-LLM の 2 値コードブック)。
     #? 表は層ごとに持つ。最初の学習ステップで重みに多いパターンから始め、学習ステップごとに、選んだまとまりの平均の符号へ動かす (符号の k-means、BTC-LLM の多数決と同じ)。
     #? temperature が 0 より大きい学習ステップでは、各まとまりを全パターン (signed なら符号反転も) の softmax の重みで混ぜる (DKM 型の柔らかい割り当て)。0 なら固い割り当てに STE で勾配を通す。
-    #? spec.act で入力 (活性化) も偽量子化できる (int8、16 個ずつの FP4 + uint6 のブロックスケール、または NVFP4 = FP4 + UE4M3 のブロックスケール)。
+    #? spec.act で入力 (活性化) も偽量子化できる (int8、16 個ずつの FP4 + uint6 のブロックスケール (VS-Quant 型、tn4k-subbit-accel と同じ)、または NVFP4 = FP4 + UE4M3 のブロックスケール)。
+    #? fp4 と nvfp4 のブロックスケールの上には、テンソルで 1 つの静的なスケールを置く (学習中の |x| の最大の移動平均。quaver の BlockScaler + RangeScaler と同じ形)。
     #! 偽量子化なので、計算は浮動小数点のまま。重みのスケールは行ごとに 1 つで、最小二乗の値 (符号 x 重みの平均) を使う。
     #! 毎ステップ表を動かし、Python の値で分岐するので、train.compile と train.cuda_graph は false にする。
     '''
     
-    words  : torch.Tensor
-    sums   : torch.Tensor
-    fp4    : torch.Tensor
-    fp4_mid: torch.Tensor
+    words    : torch.Tensor
+    sums     : torch.Tensor
+    fp4      : torch.Tensor
+    fp4_mid  : torch.Tensor
+    act_range: torch.Tensor
     
     def __init__(self, in_features: int, out_features: int, spec: QuantSpec, seed: int) -> None:
         '''
@@ -67,6 +71,9 @@ class QuantLinear(nn.Linear):
         values = torch.tensor(FP4_VALUES)
         self.register_buffer("fp4"    , values                       , persistent=False)
         self.register_buffer("fp4_mid", (values[1:] + values[:-1]) / 2, persistent=False)
+        
+        # 活性化のテンソルのスケールのもとになる |x| の最大 (まだ測っていなければ NaN)。fp4 と nvfp4 のときだけチェックポイントに入れる
+        self.register_buffer("act_range", torch.tensor(torch.nan), persistent=spec.act in ("fp4", "nvfp4"))
         return None
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -74,25 +81,31 @@ class QuantLinear(nn.Linear):
         #* x W^T を、量子化した重みで返す (none ではそのままの重み)。
         '''
         
-        # 活性化 (入力) の偽量子化、勾配は STE。int8: トークンごとのスケール。fp4 と nvfp4: 16 個ずつのブロックの FP4 で、ブロックのスケールは uint6 か UE4M3
+        # 活性化 (入力) の偽量子化、勾配は STE。int8: トークンごとの動的なスケール。fp4 と nvfp4: 16 個ずつのブロックの FP4 で、ブロックのスケールは uint6 か UE4M3、その上にテンソルで 1 つの静的なスケール
         act = self.spec.act
         if act == "int8":
             step = x.detach().abs().amax(dim=-1, keepdim=True).float().clamp_min(SCALE_MIN) / 127
             x    = x + ((x.detach().float() / step).round().clamp(-127, 127) * step - x.detach()).to(x.dtype)
         elif act in ("fp4", "nvfp4"):
-            # ブロックのスケール: fp4 は uint6 の整数比 (切り上げ)。nvfp4 は UE4M3 (トークンの最大のブロックを 448 とした値を、仮数 3bit に丸める)
-            blocks = x.detach().float().unflatten(-1, (-1, FP4_BLOCK))
-            peak   = blocks.abs().amax(dim=-1, keepdim=True)
-            top    = peak.amax(dim=-2, keepdim=True).clamp_min(SCALE_MIN)
-            if act == "fp4":
-                scale = (peak / top * UINT6_MAX).ceil().clamp(0, UINT6_MAX) * top / UINT6_MAX / FP4_VALUES[-1]
-            else:
-                value = peak / top * E4M3_MAX
-                step  = 2.0 ** (torch.floor(torch.log2(value.clamp_min(SCALE_MIN))).clamp_min(E4M3_MIN_EXP) - E4M3_MANTISSA)
-                scale = ((value / step).round() * step).clamp_max(E4M3_MAX) * top / E4M3_MAX / FP4_VALUES[-1]
+            # テンソルのスケール: 学習中は |x| の最大の移動平均を追い、評価ではそれを使い続ける (quaver の RangeScaler と同じ静的なスケール)
+            if self.training and torch.is_grad_enabled():
+                with torch.no_grad():
+                    current = x.detach().abs().amax().float()
+                    self.act_range.copy_(torch.where(torch.isnan(self.act_range), current, ACT_MOMENTUM * self.act_range + (1 - ACT_MOMENTUM) * current))
             
-            # 各値を FP4 (E2M1) のいちばん近い値に丸める (ブロックの最大は 6 を超えないように切る)
-            scale = scale.clamp_min(SCALE_MIN)
+            # ブロックのスケール: |ブロック| の最大 / 6 / テンソルのスケールを、uint6 (1〜63 の整数) か UE4M3 (1/512〜448、仮数 3bit) に丸める (偶数への丸め、quaver の compute_block() と同じ)
+            top    = UINT6_MAX if act == "fp4" else E4M3_MAX
+            tensor = (self.act_range / (top * FP4_VALUES[-1])).clamp_min(SCALE_MIN)
+            blocks = x.detach().float().unflatten(-1, (-1, FP4_BLOCK))
+            ratio  = blocks.abs().amax(dim=-1, keepdim=True) / FP4_VALUES[-1] / tensor
+            if act == "fp4":
+                code = ratio.round().clamp(1, UINT6_MAX)
+            else:
+                step = 2.0 ** (torch.floor(torch.log2(ratio.clamp_min(SCALE_MIN))).clamp_min(E4M3_MIN_EXP) - E4M3_MANTISSA)
+                code = ((ratio / step).round() * step).clamp(2.0 ** (E4M3_MIN_EXP - E4M3_MANTISSA), E4M3_MAX)
+            scale = code * tensor
+            
+            # 各値を FP4 (E2M1) のいちばん近い値に丸める (6 を超える値は 6 で切る)
             level = self.fp4[torch.bucketize((blocks / scale).abs().clamp_max(FP4_VALUES[-1]), self.fp4_mid)]
             x     = x + ((blocks.sign() * level * scale).flatten(-2) - x.detach()).to(x.dtype)
         
