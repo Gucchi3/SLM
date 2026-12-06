@@ -146,6 +146,24 @@ class LoopSpec:
 
 
 @dataclass(frozen=True)
+class QuantSpec:
+    '''
+    #* ブロックの線形層の重みの偽量子化 (QAT) の設定を持つ。
+    #? QuantLinear (quant_linear.py) が使う。埋め込み、出力層、畳み込み、正規化は量子化しない。
+    #! method は none (量子化しない)、w1 (符号 x 行ごとのスケール)、codebook (block 個の符号を words 語の表から番号で選ぶ)。
+    #! codebook の番号は log2(words) bit なので、words は 2 の累乗にする。signed が true なら words / 2 個のパターンとその符号反転を選ぶ (s4k4 は block 4、words 4、signed true)。
+    #! soft が true だと、学習の最初の 80% は全パターンを softmax で混ぜる柔らかい割り当てにする (温度 0.3 から 0.01 へ下げる)。words が大きいとメモリを多く使う。
+    #! none と w1 では block、words、signed、soft は使わない。
+    '''
+    
+    method: Literal["none", "w1", "codebook"]
+    block : int
+    words : int
+    signed: bool
+    soft  : bool
+
+
+@dataclass(frozen=True)
 class HybridSpec:
     '''
     #* hybrid モデル 1 つの形をすべて持つ。mixers の 1 文字が 1 ブロックになり、その順に通す。
@@ -165,3 +183,4 @@ class HybridSpec:
     ffn        : FfnSpec
     norm       : NormSpec
     loop       : LoopSpec
+    quant      : QuantSpec

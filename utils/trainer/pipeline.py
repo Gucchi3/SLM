@@ -7,6 +7,7 @@ from rich.panel   import Panel
 from tokenizers   import Tokenizer
 from types        import SimpleNamespace
 
+import json
 import torch
 
 from model                      import build_model
@@ -29,7 +30,7 @@ def pipeline_train(config: SimpleNamespace) -> None:
     #? main.py から呼ぶ。loop.py の loop_train() を呼び、そこから train.py と evaluate.py を呼ぶ。
     #! train.method は normal か distill にする。distill では model.teacher_name、model.teacher_checkpoint、train.distillation も要る (教師の形は model.teacher_spec、null なら model.spec と同じ)。
     #! train.resume に train_state.pt を指定すると、同じログのフォルダで、その状態から学習を続ける。モデルと最適化器は保存した学習と同じにする。
-    #! 学習の後のテストには best.pth (検証の perplexity が一番低い重み) を使う。
+    #! 学習の後のテストには best.pth (検証の perplexity が一番低い重み) を使い、結果をログのフォルダの test.json に保存する。
     #! test データが無いとき (tool/data の --split で test が 0) は、テストの代わりに validator.benchmark のベンチマークを best.pth で実行し、benchmark.json をログのフォルダに置く。
     '''
     
@@ -44,6 +45,11 @@ def pipeline_train(config: SimpleNamespace) -> None:
     choices = sorted(set(getattr(loop, "times_train", None) or []))
     if len(choices) >= 2 and config.train.cuda_graph:
         raise Error("CUDA Graph cannot change the number of loops.", detail=f"model.spec.loop.times_train: {choices}, train.cuda_graph: true", hint="Set train.cuda_graph to false, or use one number in model.spec.loop.times_train.", code=43)
+    
+    # 重みを量子化するときは、量子化の表を毎ステップ動かすので、CUDA Graph と compile を使えない
+    quant = getattr(getattr(getattr(config.model, "spec", None), "quant", None), "method", "none")
+    if quant != "none" and (config.train.cuda_graph or config.train.compile):
+        raise Error("Weight quantization cannot use CUDA Graph or compile.", detail=f"model.spec.quant.method: {quant}, train.cuda_graph: {config.train.cuda_graph}, train.compile: {config.train.compile}", hint="Set train.cuda_graph and train.compile to false.", code=44)
     
     # シードとデバイスを設定する
     setup_seed(config.run.seed)
@@ -103,6 +109,7 @@ def pipeline_train(config: SimpleNamespace) -> None:
     if len(bundle.test_loader) > 0:
         test_metrics = evaluate_epoch(config, device, model, bundle.test_loader, components, "Test", low_precision=False)
         Console().print(Panel(f"[bold green]Test loss: {test_metrics.loss:.4f} | Test perplexity: {test_metrics.perplexity:.2f} | Test accuracy: {test_metrics.accuracy:.2%}[/bold green]", border_style="green", expand=False))
+        (log_dir / "test.json").write_text(json.dumps({"test_loss": test_metrics.loss, "test_ppl": test_metrics.perplexity, "test_acc": test_metrics.accuracy}, indent=4), encoding="utf-8")
     else:
         benchmark_tasks(model.eval(), Tokenizer.from_file(str(Path(config.data.tokenizer_dir) / "tokenizer.json")), device, config, log_dir, str(best_path))
     return None

@@ -9,7 +9,13 @@ import torch
 
 from .hybrid_block import HybridBlock
 from .int_norm     import IntNorm
+from .quant_linear import QuantLinear
 from .types        import HybridSpec, MixerName
+
+# 柔らかい割り当ての温度: 学習の最初の SOFT_SHARE の割合で SOFT_START から SOFT_END へ指数的に下げ、残りは 0 (固い割り当て)。以前の tinylm_subbit と同じ値
+SOFT_START = 0.3
+SOFT_END   = 0.01
+SOFT_SHARE = 0.8
 
 
 
@@ -123,3 +129,15 @@ class HybridLm(nn.Module):
         if self.embed_up is not None:
             h = self.head_down(h) if self.head_down is not None else F.linear(h, self.embed_up.weight.t())
         return self.head(h)
+    
+    def quant_progress(self, fraction: float) -> None:
+        '''
+        #* 学習の進み (0 から 1) に合わせて、量子化する線形層の柔らかい割り当ての温度を決める。
+        #? utils/trainer/train.py が、重みを更新するたびに呼ぶ。spec.quant.soft が false なら温度は 0 のまま。
+        '''
+        
+        temperature = SOFT_START * (SOFT_END / SOFT_START) ** (fraction / SOFT_SHARE) if self.spec.quant.soft and fraction < SOFT_SHARE else 0.0
+        for module in self.modules():
+            if isinstance(module, QuantLinear):
+                module.temperature = temperature
+        return None

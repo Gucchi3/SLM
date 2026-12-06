@@ -2,15 +2,17 @@
 # @brief hybrid モデルの 1 ブロック: トークンミキサー (短畳み込み、Gated DeltaNet、注意) と MLP を、それぞれ正規化の後に置く
 
 from functools import partial
+from itertools import count
 from torch     import nn
 from torch.nn  import functional as F
 from typing    import Literal, cast
 
 import torch
 
-from .gated_delta import gated_delta_chunk
-from .int_norm    import IntNorm
-from .types       import HybridSpec, MixerName
+from .gated_delta  import gated_delta_chunk
+from .int_norm     import IntNorm
+from .quant_linear import QuantLinear
+from .types        import HybridSpec, MixerName
 
 
 
@@ -20,6 +22,7 @@ class HybridBlock(nn.Module):
     #? HybridLm (hybrid_lm.py) が HybridSpec.mixers の 1 文字ごとに 1 つ作る。計算はアーキテクチャ探索の ArchBlock と同じ。
     #? "c" は LFM2 のゲート付き短畳み込み。qkv から B、C、h を作り、(B x h) を因果的な深さ方向の畳み込みに通してから C を掛ける。
     #? "g" は Gated DeltaNet (Qwen3.5 の形)。"a" と "w" は kv_heads 組の因果注意 (GQA) で、"w" は直近 window トークンだけを見る。
+    #? 線形層は QuantLinear (quant_linear.py) で、spec.quant に従って重みを偽量子化する (method が none なら普通の線形層と同じ)。
     #! 線形層にバイアスは無い。重みの初期値は標準偏差 0.02 の正規分布。
     '''
     
@@ -41,17 +44,26 @@ class HybridBlock(nn.Module):
         self.index  = index
         self.spec   = spec
         self.attn   = spec.attn_global if mixer == "a" else spec.attn_window
+        seeds       = count(index * 16)
+        
+        # 線形層を作る (バイアスなし。spec.quant で重みを偽量子化し、表の乱数のシードは層ごとに変える)
+        def linear(in_features: int, out_features: int) -> QuantLinear:
+            '''
+            #* spec.quant で重みを偽量子化する線形層を 1 つ作る。
+            '''
+            
+            return QuantLinear(in_features, out_features, spec.quant, next(seeds))
         
         # ミキサーの層: 畳み込み (c)、ゲートと頭ごとの正規化を持つ Gated DeltaNet (g)、注意 (a, w)
         if mixer == "c":
-            self.qkv  = nn.Linear(spec.dim, 3 * spec.dim, bias=False)
+            self.qkv  = linear(spec.dim, 3 * spec.dim)
             self.conv = nn.Conv1d(spec.dim, spec.dim, spec.conv.kernel, groups=spec.dim, bias=False)
-            self.proj = nn.Linear(spec.dim, spec.dim, bias=False)
+            self.proj = linear(spec.dim, spec.dim)
         elif mixer == "g":
             width        = spec.gdn.heads * spec.gdn.head_dim
-            self.qkv     = nn.Linear(spec.dim, 4 * width + 2 * spec.gdn.heads, bias=False)
+            self.qkv     = linear(spec.dim, 4 * width + 2 * spec.gdn.heads)
             self.conv    = nn.Conv1d(3 * width, 3 * width, spec.gdn.kernel, groups=3 * width, bias=False)
-            self.proj    = nn.Linear(width, spec.dim, bias=False)
+            self.proj    = linear(width, spec.dim)
             self.hnorm   = nn.RMSNorm(spec.gdn.head_dim)
             self.a_log   = nn.Parameter(torch.log(torch.linspace(1.0, 16.0, spec.gdn.heads)))
             self.dt_bias = nn.Parameter(torch.zeros(spec.gdn.heads))
@@ -59,18 +71,18 @@ class HybridBlock(nn.Module):
             # 注意: q と、k と v (MLA では潜在ベクトルを作り、kv_up で広げる)、q と k の正規化、出力のゲート
             attn       = self.attn
             kv_width   = 2 * attn.kv_heads * attn.head_dim
-            self.qkv   = nn.Linear(spec.dim, attn.heads * attn.head_dim + (attn.kv.mla.latent if attn.kv.mla.enable else kv_width), bias=False)
-            self.kv_up = nn.Linear(attn.kv.mla.latent, kv_width, bias=False) if attn.kv.mla.enable else None
-            self.proj  = nn.Linear(attn.heads * attn.head_dim, spec.dim, bias=False)
+            self.qkv   = linear(spec.dim, attn.heads * attn.head_dim + (attn.kv.mla.latent if attn.kv.mla.enable else kv_width))
+            self.kv_up = linear(attn.kv.mla.latent, kv_width) if attn.kv.mla.enable else None
+            self.proj  = linear(attn.heads * attn.head_dim, spec.dim)
             self.qn    = nn.RMSNorm(attn.head_dim) if attn.qk_norm else None
             self.kn    = nn.RMSNorm(attn.head_dim) if attn.qk_norm else None
-            self.gate  = nn.Linear(spec.dim, attn.heads * (attn.head_dim if attn.out_gate == "element" else 1), bias=False) if attn.out_gate != "none" else None
+            self.gate  = linear(spec.dim, attn.heads * (attn.head_dim if attn.out_gate == "element" else 1)) if attn.out_gate != "none" else None
         
         # MLP の層 (GELU、2 乗した ReLU、または SwiGLU。SwiGLU はゲートと up を 1 つの行列にまとめる)
-        self.fc  = nn.Linear(spec.dim, (2 if spec.ffn.type == "swiglu" else 1) * spec.ffn.hidden, bias=False)
-        self.out = nn.Linear(spec.ffn.hidden, spec.dim, bias=False)
+        self.fc  = linear(spec.dim, (2 if spec.ffn.type == "swiglu" else 1) * spec.ffn.hidden)
+        self.out = linear(spec.ffn.hidden, spec.dim)
         
-        # 線形層の重みの初期値
+        # 線形層の重みの初期値 (QuantLinear も nn.Linear)
         for module in self.modules():
             if isinstance(module, nn.Linear):
                 nn.init.normal_(module.weight, std=0.02)

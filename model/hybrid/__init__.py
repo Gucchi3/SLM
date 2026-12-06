@@ -1,6 +1,7 @@
 from .build_hybrid import build_hybrid_model
 from .hybrid_lm    import HybridLm
-from .types        import HybridSpec
+from .quant_linear import QuantLinear
+from .types        import HybridSpec, QuantSpec
 
 '''
 hybrid/
@@ -16,6 +17,7 @@ hybrid/
 │   ├── FfnSpec
 │   ├── NormSpec
 │   ├── LoopSpec
+│   ├── QuantSpec
 │   └── HybridSpec
 ├── build_hybrid.py
 │   ├── build_hybrid_model()
@@ -25,10 +27,15 @@ hybrid/
 ├── int_norm.py
 │   └── IntNorm
 │       └── forward()
+├── quant_linear.py
+│   └── QuantLinear
+│       ├── forward()
+│       └── quant_bits()
 ├── hybrid_block.py
 │   └── HybridBlock
 │       └── forward()
 └── hybrid_lm.py
     └── HybridLm
-        └── forward()
+        ├── forward()
+        └── quant_progress()
 '''
