@@ -19,6 +19,10 @@ MOMENTUM = 0.9
 FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 FP4_BLOCK  = 16
 UINT6_MAX  = 63
+# NVFP4 のブロックスケール (UE4M3) の最大値と、正規化数の最小の指数、仮数の bit 数
+E4M3_MAX      = 448.0
+E4M3_MIN_EXP  = -6
+E4M3_MANTISSA = 3
 
 
 
@@ -30,7 +34,7 @@ class QuantLinear(nn.Linear):
     #? signed が true の codebook は、words / 2 個のパターンとその符号反転を選べる (s4k4 は block 4、words 4、signed)。false は words 個のパターンから選ぶだけ (BTC-LLM の 2 値コードブック)。
     #? 表は層ごとに持つ。最初の学習ステップで重みに多いパターンから始め、学習ステップごとに、選んだまとまりの平均の符号へ動かす (符号の k-means、BTC-LLM の多数決と同じ)。
     #? temperature が 0 より大きい学習ステップでは、各まとまりを全パターン (signed なら符号反転も) の softmax の重みで混ぜる (DKM 型の柔らかい割り当て)。0 なら固い割り当てに STE で勾配を通す。
-    #? spec.act で入力 (活性化) も偽量子化できる (int8、または 16 個ずつの FP4 + uint6 のブロックスケール)。
+    #? spec.act で入力 (活性化) も偽量子化できる (int8、16 個ずつの FP4 + uint6 のブロックスケール、または NVFP4 = FP4 + UE4M3 のブロックスケール)。
     #! 偽量子化なので、計算は浮動小数点のまま。重みのスケールは行ごとに 1 つで、最小二乗の値 (符号 x 重みの平均) を使う。
     #! 毎ステップ表を動かし、Python の値で分岐するので、train.compile と train.cuda_graph は false にする。
     '''
@@ -70,19 +74,27 @@ class QuantLinear(nn.Linear):
         #* x W^T を、量子化した重みで返す (none ではそのままの重み)。
         '''
         
-        # 活性化 (入力) の偽量子化、勾配は STE。int8: トークンごとのスケール。fp4: 16 個ずつのブロックで、ブロックのスケールはトークンの最大のブロックに対する uint6 の整数比
+        # 活性化 (入力) の偽量子化、勾配は STE。int8: トークンごとのスケール。fp4 と nvfp4: 16 個ずつのブロックの FP4 で、ブロックのスケールは uint6 か UE4M3
         act = self.spec.act
         if act == "int8":
             step = x.detach().abs().amax(dim=-1, keepdim=True).float().clamp_min(SCALE_MIN) / 127
             x    = x + ((x.detach().float() / step).round().clamp(-127, 127) * step - x.detach()).to(x.dtype)
-        elif act == "fp4":
+        elif act in ("fp4", "nvfp4"):
+            # ブロックのスケール: fp4 は uint6 の整数比 (切り上げ)。nvfp4 は UE4M3 (トークンの最大のブロックを 448 とした値を、仮数 3bit に丸める)
             blocks = x.detach().float().unflatten(-1, (-1, FP4_BLOCK))
             peak   = blocks.abs().amax(dim=-1, keepdim=True)
             top    = peak.amax(dim=-2, keepdim=True).clamp_min(SCALE_MIN)
-            code   = (peak / top * UINT6_MAX).ceil().clamp(0, UINT6_MAX)
-            scale  = (code * top / UINT6_MAX / FP4_VALUES[-1]).clamp_min(SCALE_MIN)
-            level  = self.fp4[torch.bucketize((blocks / scale).abs().clamp_max(FP4_VALUES[-1]), self.fp4_mid)]
-            x      = x + ((blocks.sign() * level * scale).flatten(-2) - x.detach()).to(x.dtype)
+            if act == "fp4":
+                scale = (peak / top * UINT6_MAX).ceil().clamp(0, UINT6_MAX) * top / UINT6_MAX / FP4_VALUES[-1]
+            else:
+                value = peak / top * E4M3_MAX
+                step  = 2.0 ** (torch.floor(torch.log2(value.clamp_min(SCALE_MIN))).clamp_min(E4M3_MIN_EXP) - E4M3_MANTISSA)
+                scale = ((value / step).round() * step).clamp_max(E4M3_MAX) * top / E4M3_MAX / FP4_VALUES[-1]
+            
+            # 各値を FP4 (E2M1) のいちばん近い値に丸める (ブロックの最大は 6 を超えないように切る)
+            scale = scale.clamp_min(SCALE_MIN)
+            level = self.fp4[torch.bucketize((blocks / scale).abs().clamp_max(FP4_VALUES[-1]), self.fp4_mid)]
+            x     = x + ((blocks.sign() * level * scale).flatten(-2) - x.detach()).to(x.dtype)
         
         # 量子化しないとき
         method = self.spec.method

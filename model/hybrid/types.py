@@ -156,6 +156,7 @@ class QuantSpec:
     #! none と w1 では block、words、signed、soft は使わない。
     #! act は線形層の入力 (活性化) の偽量子化。none は量子化しない。int8 はトークンごとのスケールの INT8。
     #! fp4 は 16 個ずつのブロックの FP4 (E2M1) で、ブロックのスケールは uint6 (トークンごとの最大のブロックを 63 とする整数)。tn4k-subbit-accel の FP4 + uint6 の形を真似たもの。
+    #! nvfp4 は NVFP4 と同じ 16 個ずつの FP4 + UE4M3 のブロックスケール。2 段目のスケールは、NVFP4 のテンソルごとではなくトークンごとの浮動小数点にする (fp4 と同じ)。
     '''
     
     method: Literal["none", "w1", "codebook"]
@@ -163,7 +164,7 @@ class QuantSpec:
     words : int
     signed: bool
     soft  : bool
-    act   : Literal["none", "int8", "fp4"]
+    act   : Literal["none", "int8", "fp4", "nvfp4"]
 
 
 @dataclass(frozen=True)

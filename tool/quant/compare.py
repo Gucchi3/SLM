@@ -52,7 +52,7 @@ def run_compare() -> None:
     parser.add_argument("--seeds"     , type=int  , nargs="+", default=[0]   , help="run every quantizer once with each seed")
     parser.add_argument("--qat_steps" , type=int  , default=QAT_STEPS        , help="steps of each QAT run")
     parser.add_argument("--lr"        , type=float, default=QAT_LEARNING_RATE, help="learning rate of the QAT (AdamW)")
-    parser.add_argument("--act"       , choices=["none", "int8", "fp4"], default="none", help="activation quantization of every QAT run")
+    parser.add_argument("--act"       , choices=["none", "int8", "fp4", "nvfp4"], default="none", help="activation quantization of every QAT run")
     parser.add_argument("--soft_share", type=float, default=hybrid_lm.SOFT_SHARE      , help="share of the QAT steps with soft assignment")
     parser.add_argument("--soft_start", type=float, default=hybrid_lm.SOFT_START      , help="first temperature of the soft assignment")
     parser.add_argument("--tag"       , default="", help="text added to the name of each run in results.json (to tell settings apart)")
