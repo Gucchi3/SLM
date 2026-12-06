@@ -12,7 +12,7 @@ import shutil
 import torch
 
 from model            import build_model
-from model.hybrid     import QuantLinear, hybrid_lm
+from model.hybrid     import QuantLinear, hybrid_lm, quant_linear
 from utils.exceptions import Error
 from utils.runtime    import remove_pycache
 from utils.trainer    import pipeline_train
@@ -46,28 +46,32 @@ def run_compare() -> None:
     
     # 引数を読む
     parser = argparse.ArgumentParser(description="Compare weight quantizers (FP32, W1, s4k4, BTC-LLM binary codebooks) on one small model.")
-    parser.add_argument("--config"    , type=Path , required=True)
-    parser.add_argument("--runs"      , nargs="+" , default=list(DEFAULT_RUNS), help="fp32, w1, s<n>k<K>[_hard], u<n>k<K>[_hard]")
-    parser.add_argument("--base"      , type=Path , default=None             , help="best.pth of the FP32 run, to skip training it")
-    parser.add_argument("--seeds"     , type=int  , nargs="+", default=[0]   , help="run every quantizer once with each seed")
-    parser.add_argument("--qat_steps" , type=int  , default=QAT_STEPS        , help="steps of each QAT run")
-    parser.add_argument("--lr"        , type=float, default=QAT_LEARNING_RATE, help="learning rate of the QAT (AdamW)")
-    parser.add_argument("--act"       , choices=["none", "int8", "fp4", "nvfp4"], default="none", help="activation quantization of every QAT run")
-    parser.add_argument("--soft_share", type=float, default=hybrid_lm.SOFT_SHARE      , help="share of the QAT steps with soft assignment")
-    parser.add_argument("--soft_start", type=float, default=hybrid_lm.SOFT_START      , help="first temperature of the soft assignment")
-    parser.add_argument("--tag"       , default="", help="text added to the name of each run in results.json (to tell settings apart)")
-    parser.add_argument("--keep"      , action="store_true"                  , help="keep the weights of every run")
+    parser.add_argument("--config"     , type=Path , required=True)
+    parser.add_argument("--runs"       , nargs="+" , default=list(DEFAULT_RUNS), help="fp32, w1, s<n>k<K>[_hard], u<n>k<K>[_hard]")
+    parser.add_argument("--base"       , type=Path , default=None             , help="best.pth of the FP32 run, to skip training it")
+    parser.add_argument("--seeds"      , type=int  , nargs="+", default=[0]   , help="run every quantizer once with each seed")
+    parser.add_argument("--qat_steps"  , type=int  , default=QAT_STEPS        , help="steps of each QAT run")
+    parser.add_argument("--lr"         , type=float, default=QAT_LEARNING_RATE, help="learning rate of the QAT (AdamW)")
+    parser.add_argument("--act"        , choices=["none", "int8", "fp4", "nvfp4"], default="none", help="activation quantization of every QAT run")
+    parser.add_argument("--soft_share" , type=float, default=hybrid_lm.SOFT_SHARE      , help="share of the QAT steps with soft assignment")
+    parser.add_argument("--soft_start" , type=float, default=hybrid_lm.SOFT_START      , help="first temperature of the soft assignment")
+    parser.add_argument("--cb_momentum", type=float, default=quant_linear.MOMENTUM  , help="decay of the moving average that moves the codebook (1.0 keeps it fixed)")
+    parser.add_argument("--init_iters" , type=int  , default=quant_linear.INIT_ITERS, help="k-means steps that fit the codebook to the weights at the first step")
+    parser.add_argument("--tag"        , default="", help="text added to the name of each run in results.json (to tell settings apart)")
+    parser.add_argument("--keep"       , action="store_true"                  , help="keep the weights of every run")
     args   = parser.parse_args()
     
     # 方式の名前を読む (前の版の名前は読み替える)
     names = [RUN_ALIASES.get(name, name) for name in args.runs]
     wrong = [name for name in names if not RUN_PATTERN.fullmatch(name)]
-    if wrong or args.qat_steps < 3 or args.lr <= 0 or not 0 <= args.soft_share <= 1 or args.soft_start <= hybrid_lm.SOFT_END:
-        raise Error("Invalid runs or QAT settings.", detail=f"--runs: {' '.join(wrong) or '-'}, --qat_steps: {args.qat_steps}, --lr: {args.lr}", hint=f"Use fp32, w1, s<n>k<K> or u<n>k<K> (add _hard for hard assignment), --qat_steps 3 or more, --lr above 0, --soft_share from 0 to 1, and --soft_start above {hybrid_lm.SOFT_END}.", code=46)
+    if wrong or args.qat_steps < 3 or args.lr <= 0 or not 0 <= args.soft_share <= 1 or args.soft_start <= hybrid_lm.SOFT_END or not 0 <= args.cb_momentum <= 1 or args.init_iters < 0:
+        raise Error("Invalid runs or QAT settings.", detail=f"--runs: {' '.join(wrong) or '-'}, --qat_steps: {args.qat_steps}, --lr: {args.lr}", hint=f"Use fp32, w1, s<n>k<K> or u<n>k<K> (add _hard for hard assignment), --qat_steps 3 or more, --lr above 0, --soft_share from 0 to 1, --soft_start above {hybrid_lm.SOFT_END}, --cb_momentum from 0 to 1, and --init_iters 0 or more.", code=46)
     
-    # 柔らかい割り当ての温度の下げ方を変える (hybrid_lm の定数を、この実行の間だけ書き換える)
-    hybrid_lm.SOFT_SHARE = args.soft_share
-    hybrid_lm.SOFT_START = args.soft_start
+    # 柔らかい割り当ての温度の下げ方と、表の動かし方を変える (hybrid_lm と quant_linear の定数を、この実行の間だけ書き換える)
+    hybrid_lm.SOFT_SHARE    = args.soft_share
+    hybrid_lm.SOFT_START    = args.soft_start
+    quant_linear.MOMENTUM   = args.cb_momentum
+    quant_linear.INIT_ITERS = args.init_iters
     
     # 設定を読む (main.py と同じく、文字列の外の // から行末まではコメント)
     try:
@@ -119,7 +123,7 @@ def run_compare() -> None:
                     totals[part] += value
         test    = json.loads((log_dir / "test.json").read_text(encoding="utf-8"))
         history = json.loads((log_dir / "result.json").read_text(encoding="utf-8"))
-        results[key] = {"name": name, "seed": seed, "tag": args.tag, "qat_steps": args.qat_steps, "lr": args.lr, "soft_share": args.soft_share, "soft_start": args.soft_start, **quant, **totals, "test_ppl": test["test_ppl"], "best_val_ppl": min(record["val_ppl"] for record in history), "log_dir": log_dir.as_posix()}
+        results[key] = {"name": name, "seed": seed, "tag": args.tag, "qat_steps": args.qat_steps, "lr": args.lr, "soft_share": args.soft_share, "soft_start": args.soft_start, "cb_momentum": args.cb_momentum, "init_iters": args.init_iters, **quant, **totals, "test_ppl": test["test_ppl"], "best_val_ppl": min(record["val_ppl"] for record in history), "log_dir": log_dir.as_posix()}
         stored.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         
         # 重いファイルを消す (fp32 の best.pth は QAT の始まりなので残す)

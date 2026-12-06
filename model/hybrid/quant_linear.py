@@ -13,8 +13,10 @@ from .types import QuantSpec
 SCALE_MIN = 1e-8
 # 行ごとのスケール 1 つの bit 数 (FP16 で持つとして数える)
 SCALE_BITS = 16
-# 表を動かす平均の減衰率 (以前の tinylm_subbit と同じ)
+# 表を動かす平均の減衰率 (以前の tinylm_subbit と同じ)。1.0 なら表は最初のまま動かない
 MOMENTUM = 0.9
+# 最初の学習ステップで表を重みに合わせる k-means の回数 (0 なら多いパターンの上位のまま。BTC-LLM は収束まで回す)
+INIT_ITERS = 0
 # FP4 (E2M1) で表せる大きさと、活性化の FP4 のブロックの大きさ、uint6 のブロックスケールの最大値
 FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 FP4_BLOCK  = 16
@@ -122,7 +124,7 @@ class QuantLinear(nn.Linear):
             hard  = signs * (signs * rows).mean(dim=1, keepdim=True).clamp_min(SCALE_MIN)
             return F.linear(x, (weight + (hard - weight).detach()).to(x.dtype))
         
-        # codebook: 最初の学習ステップで、表を重みに多いパターンから始める (読み込んだ表があれば読み込んだまま)
+        # codebook: 最初の学習ステップで、表を重みに多いパターンから始め、INIT_ITERS 回の k-means で合わせる (読み込んだ表があれば読み込んだまま)
         stepping = self.training and torch.is_grad_enabled()
         block    = self.spec.block
         blocks   = rows.view(-1, block)
@@ -133,6 +135,16 @@ class QuantLinear(nn.Linear):
                 patterns, counts = torch.unique(signs, dim=0, return_counts=True)
                 common           = patterns[counts.argsort(descending=True)][: self.words.shape[0]]
                 self.words[: len(common)] = common
+                
+                # INIT_ITERS 回の k-means で表を重みに合わせる (割り当てと、選ばれたまとまりの平均の符号をくり返す。選ばれなかったパターンはそのまま)
+                normal = (rows / rows.abs().mean(dim=1, keepdim=True).clamp_min(SCALE_MIN)).view(-1, block)
+                for _ in range(INIT_ITERS):
+                    scores = blocks @ self.words.T
+                    index  = scores.abs().argmax(dim=1) if self.spec.signed else scores.argmax(dim=1)
+                    turn   = torch.where(scores.gather(1, index[:, None]) >= 0, 1.0, -1.0) if self.spec.signed else torch.ones(len(index), 1, device=rows.device)
+                    picked = torch.zeros_like(self.sums).index_add_(0, index, turn * normal)
+                    used   = torch.bincount(index, minlength=len(self.words))[:, None] > 0
+                    self.words.copy_(torch.where(used, torch.where(picked >= 0, 1.0, -1.0), self.words))
                 self.sums.copy_(self.words * 1e-3)
             self.prepared = True
         
