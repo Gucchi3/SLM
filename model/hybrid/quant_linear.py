@@ -15,6 +15,10 @@ SCALE_MIN = 1e-8
 SCALE_BITS = 16
 # 表を動かす平均の減衰率 (以前の tinylm_subbit と同じ)
 MOMENTUM = 0.9
+# FP4 (E2M1) で表せる大きさと、活性化の FP4 のブロックの大きさ、uint6 のブロックスケールの最大値
+FP4_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+FP4_BLOCK  = 16
+UINT6_MAX  = 63
 
 
 
@@ -26,12 +30,15 @@ class QuantLinear(nn.Linear):
     #? signed が true の codebook は、words / 2 個のパターンとその符号反転を選べる (s4k4 は block 4、words 4、signed)。false は words 個のパターンから選ぶだけ (BTC-LLM の 2 値コードブック)。
     #? 表は層ごとに持つ。最初の学習ステップで重みに多いパターンから始め、学習ステップごとに、選んだまとまりの平均の符号へ動かす (符号の k-means、BTC-LLM の多数決と同じ)。
     #? temperature が 0 より大きい学習ステップでは、各まとまりを全パターン (signed なら符号反転も) の softmax の重みで混ぜる (DKM 型の柔らかい割り当て)。0 なら固い割り当てに STE で勾配を通す。
+    #? spec.act で入力 (活性化) も偽量子化できる (int8、または 16 個ずつの FP4 + uint6 のブロックスケール)。
     #! 偽量子化なので、計算は浮動小数点のまま。重みのスケールは行ごとに 1 つで、最小二乗の値 (符号 x 重みの平均) を使う。
     #! 毎ステップ表を動かし、Python の値で分岐するので、train.compile と train.cuda_graph は false にする。
     '''
     
-    words: torch.Tensor
-    sums : torch.Tensor
+    words  : torch.Tensor
+    sums   : torch.Tensor
+    fp4    : torch.Tensor
+    fp4_mid: torch.Tensor
     
     def __init__(self, in_features: int, out_features: int, spec: QuantSpec, seed: int) -> None:
         '''
@@ -51,12 +58,31 @@ class QuantLinear(nn.Linear):
         words     = torch.randint(0, 2, (count, spec.block if count else 0), generator=generator).float() * 2 - 1
         self.register_buffer("words", words       , persistent=count > 0)
         self.register_buffer("sums" , words * 1e-3, persistent=count > 0)
+        
+        # 活性化の FP4 の値と、丸めの境目 (隣どうしの値の真ん中)
+        values = torch.tensor(FP4_VALUES)
+        self.register_buffer("fp4"    , values                       , persistent=False)
+        self.register_buffer("fp4_mid", (values[1:] + values[:-1]) / 2, persistent=False)
         return None
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         '''
         #* x W^T を、量子化した重みで返す (none ではそのままの重み)。
         '''
+        
+        # 活性化 (入力) の偽量子化、勾配は STE。int8: トークンごとのスケール。fp4: 16 個ずつのブロックで、ブロックのスケールはトークンの最大のブロックに対する uint6 の整数比
+        act = self.spec.act
+        if act == "int8":
+            step = x.detach().abs().amax(dim=-1, keepdim=True).float().clamp_min(SCALE_MIN) / 127
+            x    = x + ((x.detach().float() / step).round().clamp(-127, 127) * step - x.detach()).to(x.dtype)
+        elif act == "fp4":
+            blocks = x.detach().float().unflatten(-1, (-1, FP4_BLOCK))
+            peak   = blocks.abs().amax(dim=-1, keepdim=True)
+            top    = peak.amax(dim=-2, keepdim=True).clamp_min(SCALE_MIN)
+            code   = (peak / top * UINT6_MAX).ceil().clamp(0, UINT6_MAX)
+            scale  = (code * top / UINT6_MAX / FP4_VALUES[-1]).clamp_min(SCALE_MIN)
+            level  = self.fp4[torch.bucketize((blocks / scale).abs().clamp_max(FP4_VALUES[-1]), self.fp4_mid)]
+            x      = x + ((blocks.sign() * level * scale).flatten(-2) - x.detach()).to(x.dtype)
         
         # 量子化しないとき
         method = self.spec.method

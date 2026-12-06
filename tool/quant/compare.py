@@ -12,30 +12,22 @@ import shutil
 import torch
 
 from model            import build_model
-from model.hybrid     import QuantLinear
+from model.hybrid     import QuantLinear, hybrid_lm
 from utils.exceptions import Error
 from utils.runtime    import remove_pycache
 from utils.trainer    import pipeline_train
 
-# 比べる方式: 名前ごとの (表示名, model.spec.quant)。fp32 は量子化しない土台で、ほかはその重みから QAT で始める
-RUNS: dict[str, tuple[str, dict[str, str | int | bool]]] = {
-    "fp32"          : ("FP32"                        , {"method": "none"    , "block": 4 , "words": 4   , "signed": True , "soft": False}),
-    "w1"            : ("W1 (1bit)"                   , {"method": "w1"      , "block": 4 , "words": 4   , "signed": True , "soft": False}),
-    "s4k4"          : ("s4k4 (柔らかい割り当て)"     , {"method": "codebook", "block": 4 , "words": 4   , "signed": True , "soft": True }),
-    "s4k4_hard"     : ("s4k4 (固い割り当て)"         , {"method": "codebook", "block": 4 , "words": 4   , "signed": True , "soft": False}),
-    "s2k2"          : ("s2k2 (柔らかい割り当て)"     , {"method": "codebook", "block": 2 , "words": 2   , "signed": True , "soft": True }),
-    "s8k8"          : ("s8k8 (柔らかい割り当て)"     , {"method": "codebook", "block": 8 , "words": 8   , "signed": True , "soft": True }),
-    "s8k16"         : ("s8k16 (柔らかい割り当て)"    , {"method": "codebook", "block": 8 , "words": 16  , "signed": True , "soft": True }),
-    "btc16k128"     : ("BTC n=16, K=128"             , {"method": "codebook", "block": 16, "words": 128 , "signed": False, "soft": False}),
-    "btc16k256"     : ("BTC n=16, K=256"             , {"method": "codebook", "block": 16, "words": 256 , "signed": False, "soft": False}),
-    "btc16k256_soft": ("BTC n=16, K=256 (柔らかい)"  , {"method": "codebook", "block": 16, "words": 256 , "signed": False, "soft": True }),
-    "btc16k4096"    : ("BTC n=16, K=4096"            , {"method": "codebook", "block": 16, "words": 4096, "signed": False, "soft": False}),
-}
+# 方式の名前の形: fp32 (量子化しない土台)、w1 (1bit)、s<n>k<K> (符号反転の組を持つ表、s4k4 など)、u<n>k<K> (組なしの表、BTC-LLM 型)。後ろに _hard で固い割り当て (無ければ柔らかい割り当て)
+RUN_PATTERN = re.compile(r"(fp32|w1)|([su])(\d+)k(\d+)(_hard)?")
+# 前の版の名前 (BTC-LLM 型) を新しい名前に読み替える
+RUN_ALIASES = {"btc16k128": "u16k128_hard", "btc16k256": "u16k256_hard", "btc16k256_soft": "u16k256", "btc16k4096": "u16k4096_hard"}
+# --runs を省いたときの方式
+DEFAULT_RUNS = ("fp32", "w1", "s4k4", "s4k4_hard", "u16k128_hard", "u16k256_hard", "u16k256", "u16k4096_hard")
 
 # QAT の学習の設定 (以前の tinylm_subbit で効いた AdamW、学習率 4e-3。重みが 0 に寄って符号が揺れないよう weight decay は 0)
-QAT_STEPS     = 3000
-QAT_OPTIMIZER = {"name": "adamw", "learning_rate": 0.004, "weight_decay": 0.0}
-QAT_WARMUP    = 100
+QAT_STEPS         = 3000
+QAT_LEARNING_RATE = 0.004
+QAT_WARMUP        = 100
 # 結果の表を書くファイル (log_dir の下)
 TABLE_NAME = "summary.md"
 # 実行ごとに消す重いファイル (fp32 の best.pth だけは QAT の始まりに使うので残す)
@@ -49,15 +41,33 @@ def run_compare() -> None:
     #? tool/quant/__main__.py から呼ぶ。学習は utils/trainer の pipeline_train() をそのまま使う。
     #! fp32 を先に学習し、その best.pth から各方式の QAT を始める。fp32 を飛ばすときは --base で best.pth を渡す。
     #! ディスクを使いすぎないよう、各実行の後に重みと学習の状態のファイルを消す (--keep で残す)。fp32 の best.pth は残す。
+    #! 結果は log_dir/results.json に足していく (同じ名前、seed、タグの実行は上書き)。表はそこにある全部の実行から作り、seed で平均する。
     '''
     
     # 引数を読む
     parser = argparse.ArgumentParser(description="Compare weight quantizers (FP32, W1, s4k4, BTC-LLM binary codebooks) on one small model.")
-    parser.add_argument("--config", type=Path, required=True                                                      )
-    parser.add_argument("--runs"  , nargs="+", choices=list(RUNS), default=list(RUNS)                              )
-    parser.add_argument("--base"  , type=Path, default=None, help="best.pth of the FP32 run, to skip training it")
-    parser.add_argument("--keep"  , action="store_true"    , help="keep the weights of every run"                 )
+    parser.add_argument("--config"    , type=Path , required=True)
+    parser.add_argument("--runs"      , nargs="+" , default=list(DEFAULT_RUNS), help="fp32, w1, s<n>k<K>[_hard], u<n>k<K>[_hard]")
+    parser.add_argument("--base"      , type=Path , default=None             , help="best.pth of the FP32 run, to skip training it")
+    parser.add_argument("--seeds"     , type=int  , nargs="+", default=[0]   , help="run every quantizer once with each seed")
+    parser.add_argument("--qat_steps" , type=int  , default=QAT_STEPS        , help="steps of each QAT run")
+    parser.add_argument("--lr"        , type=float, default=QAT_LEARNING_RATE, help="learning rate of the QAT (AdamW)")
+    parser.add_argument("--act"       , choices=["none", "int8", "fp4"], default="none", help="activation quantization of every QAT run")
+    parser.add_argument("--soft_share", type=float, default=hybrid_lm.SOFT_SHARE      , help="share of the QAT steps with soft assignment")
+    parser.add_argument("--soft_start", type=float, default=hybrid_lm.SOFT_START      , help="first temperature of the soft assignment")
+    parser.add_argument("--tag"       , default="", help="text added to the name of each run in results.json (to tell settings apart)")
+    parser.add_argument("--keep"      , action="store_true"                  , help="keep the weights of every run")
     args   = parser.parse_args()
+    
+    # 方式の名前を読む (前の版の名前は読み替える)
+    names = [RUN_ALIASES.get(name, name) for name in args.runs]
+    wrong = [name for name in names if not RUN_PATTERN.fullmatch(name)]
+    if wrong or args.qat_steps < 3 or args.lr <= 0 or not 0 <= args.soft_share <= 1 or args.soft_start <= hybrid_lm.SOFT_END:
+        raise Error("Invalid runs or QAT settings.", detail=f"--runs: {' '.join(wrong) or '-'}, --qat_steps: {args.qat_steps}, --lr: {args.lr}", hint=f"Use fp32, w1, s<n>k<K> or u<n>k<K> (add _hard for hard assignment), --qat_steps 3 or more, --lr above 0, --soft_share from 0 to 1, and --soft_start above {hybrid_lm.SOFT_END}.", code=46)
+    
+    # 柔らかい割り当ての温度の下げ方を変える (hybrid_lm の定数を、この実行の間だけ書き換える)
+    hybrid_lm.SOFT_SHARE = args.soft_share
+    hybrid_lm.SOFT_START = args.soft_start
     
     # 設定を読む (main.py と同じく、文字列の外の // から行末まではコメント)
     try:
@@ -65,41 +75,52 @@ def run_compare() -> None:
         config = json.loads(text, object_hook=lambda data: SimpleNamespace(**data))
     except (OSError, json.JSONDecodeError) as error:
         raise Error("Failed to load the config file.", detail=f"{args.config}: {error}", hint="Check the path and the JSON format.", code=1)
-    if "fp32" not in args.runs and args.base is None:
-        raise Error("No FP32 weights to start the QAT from.", detail=f"--runs: {' '.join(args.runs)}", hint="Add fp32 to --runs, or pass --base with the best.pth of an FP32 run.", code=45)
-    root = Path(config.run.log_dir)
-    base = args.base
+    if "fp32" not in names and args.base is None:
+        raise Error("No FP32 weights to start the QAT from.", detail=f"--runs: {' '.join(names)}", hint="Add fp32 to --runs, or pass --base with the best.pth of an FP32 run.", code=45)
+    root    = Path(config.run.log_dir)
+    base    = args.base
+    stored  = root / "results.json"
+    results = json.loads(stored.read_text(encoding="utf-8")) if stored.exists() else {}
     
-    # 方式ごとに学習する (fp32 が先。QAT は fp32 の重みから、QAT の最適化器と長さで)
-    results = {}
-    for name in sorted(args.runs, key=lambda run: run != "fp32"):
-        label, quant         = RUNS[name]
+    # 方式と seed ごとに学習する (fp32 が先で、seed は最初のものだけ。QAT は fp32 の重みから、AdamW と QAT の長さで)
+    jobs = [("fp32", args.seeds[0])] if "fp32" in names else []
+    jobs = jobs + [(name, seed) for name in names if name != "fp32" for seed in args.seeds]
+    for name, seed in jobs:
+        # 名前から model.spec.quant を作る
+        match                = RUN_PATTERN.fullmatch(name)
+        assert match is not None
+        fixed, kind, block, words, hard = match.groups()
+        quant                = {"method": "none" if fixed == "fp32" else "w1", "block": 4, "words": 4, "signed": True, "soft": False} if fixed else {"method": "codebook", "block": int(block), "words": int(words), "signed": kind == "s", "soft": hard is None}
+        act                  = "none" if name == "fp32" else args.act
+        quant["act"]         = act
+        key                  = name + (f"-A{act}" if act != "none" else "") + f"-seed{seed}" + (f"-{args.tag}" if args.tag else "")
         run                  = deepcopy(config)
-        run.run.log_dir      = str(root / name)
+        run.run.seed         = seed
+        run.run.log_dir      = str(root / key)
         run.model.spec.quant = SimpleNamespace(**quant)
         if name != "fp32":
             run.model.checkpoint              = str(base)
-            run.train.steps                   = QAT_STEPS
-            run.train.eval_interval           = QAT_STEPS // 3
-            run.train.optimizer.name          = QAT_OPTIMIZER["name"]
-            run.train.optimizer.learning_rate = QAT_OPTIMIZER["learning_rate"]
-            run.train.optimizer.weight_decay  = QAT_OPTIMIZER["weight_decay"]
-            run.train.scheduler.warmup_steps  = QAT_WARMUP
-        before = set((root / name).glob("*")) if (root / name).exists() else set()
+            run.train.steps                   = args.qat_steps
+            run.train.eval_interval           = max(args.qat_steps // 3, 1)
+            run.train.optimizer.name          = "adamw"
+            run.train.optimizer.learning_rate = args.lr
+            run.train.optimizer.weight_decay  = 0.0
+            run.train.scheduler.warmup_steps  = min(QAT_WARMUP, args.qat_steps // 10)
+        before = set((root / key).glob("*")) if (root / key).exists() else set()
         pipeline_train(run)
-        log_dir = max(set((root / name).glob("*")) - before, key=lambda path: path.stat().st_mtime)
+        log_dir = max(set((root / key).glob("*")) - before, key=lambda path: path.stat().st_mtime)
         
         # bit 数を数える (量子化する線形層ごとに、重み、番号、表、スケールの bit を足す)
         model  = build_model(run.model.name, str(log_dir / "best.pth"), run.model.spec)
         totals = {"weights": 0.0, "index": 0.0, "codebook": 0.0, "scale": 0.0}
         for module in model.modules():
             if isinstance(module, QuantLinear):
-                for key, value in module.quant_bits().items():
-                    totals[key] += value
+                for part, value in module.quant_bits().items():
+                    totals[part] += value
         test    = json.loads((log_dir / "test.json").read_text(encoding="utf-8"))
         history = json.loads((log_dir / "result.json").read_text(encoding="utf-8"))
-        results[name] = {"label": label, **quant, **totals, "test_ppl": test["test_ppl"], "best_val_ppl": min(record["val_ppl"] for record in history), "log_dir": log_dir.as_posix()}
-        (root / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        results[key] = {"name": name, "seed": seed, "tag": args.tag, "qat_steps": args.qat_steps, "lr": args.lr, "soft_share": args.soft_share, "soft_start": args.soft_start, **quant, **totals, "test_ppl": test["test_ppl"], "best_val_ppl": min(record["val_ppl"] for record in history), "log_dir": log_dir.as_posix()}
+        stored.write_text(json.dumps(results, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         
         # 重いファイルを消す (fp32 の best.pth は QAT の始まりなので残す)
         if name == "fp32":
@@ -111,14 +132,19 @@ def run_compare() -> None:
         del model
         torch.cuda.empty_cache()
     
-    # 表を書く (bit/重みは、量子化する線形層の重みの数で割る。KB はそれらの層を保存するのに要る量で、毎トークン読む重みの量でもある)
-    lines = ["| 方式 | n | K | 番号 bit/重み | 全 bit/重み (表・スケール込み) | 表の割合 | 線形層の保存 KB | test PPL | 最良 val PPL |", "|---|---|---|---|---|---|---|---|---|"]
-    for name, result in results.items():
-        weights = result["weights"]
-        total   = result["index"] + result["codebook"] + result["scale"]
-        coded   = result["method"] == "codebook"
-        lines.append(f"| {result['label']} | {result['block'] if coded else '-'} | {result['words'] if coded else '-'} | {result['index'] / weights:.4f} | {total / weights:.4f} | {result['codebook'] / max(total, 1):.1%} | {total / 8 / 1024:.1f} | "
-                     f"{result['test_ppl']:.2f} | {result['best_val_ppl']:.2f} |")
+    # 表を書く (results.json の全部の実行を、名前とタグごとに seed で平均する。bit/重みは量子化する線形層の重みの数で割る。KB はそれらの層を保存する量で、毎トークン読む重みの量でもある)
+    groups: dict[str, list[dict]] = {}
+    for result in results.values():
+        label = result["name"] + (f" A-{result['act']}" if result.get("act", "none") != "none" else "") + (f" ({result['tag']})" if result["tag"] else "")
+        groups.setdefault(label, []).append(result)
+    lines = ["| 方式 | 番号 bit/重み | 全 bit/重み (表・スケール込み) | 表の割合 | 線形層の保存 KB | seed 数 | test PPL (平均) | test PPL (最小〜最大) | 最良 val PPL (平均) |", "|---|---|---|---|---|---|---|---|---|"]
+    for label, group in sorted(groups.items(), key=lambda item: sum(result["test_ppl"] for result in item[1]) / len(item[1])):
+        first   = group[0]
+        weights = first["weights"]
+        total   = first["index"] + first["codebook"] + first["scale"]
+        tests   = [result["test_ppl"] for result in group]
+        vals    = [result["best_val_ppl"] for result in group]
+        lines.append(f"| {label} | {first['index'] / weights:.4f} | {total / weights:.4f} | {first['codebook'] / max(total, 1):.1%} | {total / 8 / 1024:.1f} | {len(group)} | {sum(tests) / len(tests):.2f} | {min(tests):.2f}〜{max(tests):.2f} | {sum(vals) / len(vals):.2f} |")
     (root / TABLE_NAME).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     remove_pycache()

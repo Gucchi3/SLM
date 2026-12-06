@@ -154,6 +154,8 @@ class QuantSpec:
     #! codebook の番号は log2(words) bit なので、words は 2 の累乗にする。signed が true なら words / 2 個のパターンとその符号反転を選ぶ (s4k4 は block 4、words 4、signed true)。
     #! soft が true だと、学習の最初の 80% は全パターンを softmax で混ぜる柔らかい割り当てにする (温度 0.3 から 0.01 へ下げる)。words が大きいとメモリを多く使う。
     #! none と w1 では block、words、signed、soft は使わない。
+    #! act は線形層の入力 (活性化) の偽量子化。none は量子化しない。int8 はトークンごとのスケールの INT8。
+    #! fp4 は 16 個ずつのブロックの FP4 (E2M1) で、ブロックのスケールは uint6 (トークンごとの最大のブロックを 63 とする整数)。tn4k-subbit-accel の FP4 + uint6 の形を真似たもの。
     '''
     
     method: Literal["none", "w1", "codebook"]
@@ -161,6 +163,7 @@ class QuantSpec:
     words : int
     signed: bool
     soft  : bool
+    act   : Literal["none", "int8", "fp4"]
 
 
 @dataclass(frozen=True)
