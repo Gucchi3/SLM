@@ -84,6 +84,7 @@ def train_steps(config: SimpleNamespace, device: torch.device, model: nn.Module,
     #! CUDA で train.cuda_graph のときは、各呼び出しの最初の数回の更新はそのまま動く。その後は、micro-batch 1 つと更新 1 回をそれぞれ CUDA グラフで動かす。形の違うバッチはそのまま動く。
     #! モデルが loop_times_train (hybrid の loop.times_train) を持ち空でなければ、重みの更新ごとにその候補から周回数を選ぶ。乱数は run.seed と更新の番号だけで決まるので、再開しても複数の GPU でも同じ数になる。
     #! 候補が 2 種類以上のときは CUDA Graph を使えない (pipeline.py で止める)。1 種類なら、その回数のままグラフにする。
+    #! モデルが quant_progress() (hybrid の重みの量子化) を持てば、学習の始めと重みの更新ごとに、学習の進み (0 から 1) を渡す。
     '''
     
     # 学習モードにし、デバイス上の合計を 0 に戻す
@@ -94,12 +95,17 @@ def train_steps(config: SimpleNamespace, device: torch.device, model: nn.Module,
     totals             = {"loss": torch.zeros((), device=device, dtype=torch.float64), "correct": torch.zeros((), device=device, dtype=torch.int64), "counted": torch.zeros((), device=device, dtype=torch.int64)}
     static             = dict[str, torch.Tensor]()
     choices            = tuple(getattr(model, "loop_times_train", ()))
+    progress_fn        = getattr(getattr(model, "_orig_mod", model), "quant_progress", None)
     times              = None
     forward_graph      = None
     update_graph       = None
     samples            = 0
     micro_batches      = 0
     done               = 0
+    
+    # 重みを量子化するモデルに、学習の始めの進みを知らせる
+    if progress_fn is not None:
+        progress_fn(state.step / config.train.steps)
     
     # CUDA グラフのために、横のストリームで動かす (PyTorch がウォームアップとキャプチャにそう求めるため)
     if side_stream is not None:
@@ -151,6 +157,10 @@ def train_steps(config: SimpleNamespace, device: torch.device, model: nn.Module,
                     components.scheduler.step()
                     done       += 1
                     state.step += 1
+                    
+                    # 重みを量子化するモデルには、学習の進みを知らせる (柔らかい割り当ての温度を決める)
+                    if progress_fn is not None:
+                        progress_fn(state.step / config.train.steps)
                     
                     # log_interval 回の更新ごとに途中の損失を表示する (GPU を待つ)
                     progress.update(task, advance=1)

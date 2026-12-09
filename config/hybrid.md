@@ -120,6 +120,16 @@
                 "embed"      : false,   // true で周回ごとのループ埋め込み (学習するベクトル、初期値 0) を周回の前に足す (lemb)
                 "lora_rank"  : 0,       // 1 以上で周回ごとの LoRA を各ブロックの qkv に足す (lora8 なら 8)。0 で無し
                 "times_train": []       // 学習で重みの更新ごとにランダムに選ぶ周回数の候補 (例 [1, 3, 8])。空なら times で固定。2 種類以上なら train.cuda_graph は false にする。評価は times と、候補の数ごとの PPL
+            },
+            
+            // ブロックの線形層の重みの偽量子化 (QAT)。none 以外では train.cuda_graph と train.compile を false にする
+            "quant": {
+                "method": "none",   // none | w1 (符号 x 行ごとのスケール) | codebook (block 個の符号を words 語の表から番号で選ぶ、log2(words) / block bit)
+                "block" : 4,        // codebook の 1 まとまりの重みの数 (s4k4 なら 4、BTC-LLM 型なら 16)
+                "words" : 4,        // codebook の語の数 (2 の累乗。signed では符号反転も 1 語に数える)
+                "signed": true,     // true で words / 2 個のパターンとその符号反転を選ぶ (s4k4)。false でパターンだけ (BTC-LLM)
+                "soft"  : true,     // true で学習の最初の 80% を柔らかい割り当てにする (words が大きいとメモリを多く使う)
+                "act"   : "none"    // 活性化 (線形層の入力) の量子化: none | int8 (トークンごと) | fp4 (16 個ずつの FP4、ブロックスケールは uint6、テンソルのスケールは静的) | nvfp4 (同じでブロックスケールは UE4M3)
             }
         }
     },

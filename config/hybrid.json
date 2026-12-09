@@ -109,6 +109,15 @@
                 "embed"      : false,
                 "lora_rank"  : 0,
                 "times_train": []
+            },
+            
+            "quant": {
+                "method": "none",
+                "block" : 4,
+                "words" : 4,
+                "signed": true,
+                "soft"  : true,
+                "act"   : "none"
             }
         }
     },

@@ -57,6 +57,17 @@ def build_hybrid_model(settings: SimpleNamespace | None) -> HybridLm:
         problems.append(f"model.spec.loop: embed {loop.embed}, lora_rank {loop.lora_rank} (use lora_rank 0 or more, and use embed or lora_rank only with blocks in the loop, start < end)")
     if any(times < 1 for times in loop.times_train) or (loop.times_train and loop.start == loop.end):
         problems.append(f"model.spec.loop.times_train: {list(loop.times_train)} (use numbers of 1 or more, and only with blocks in the loop, start < end)")
+    # 量子化の値を確かめる (codebook では、block がすべての線形層の入力の数を割り切り、words が 2 の累乗で、signed なら 2 以上。活性化の fp4 と nvfp4 では入力の数が 16 の倍数)
+    quant  = spec.quant
+    widths = {spec.dim, spec.ffn.hidden, spec.gdn.heads * spec.gdn.head_dim, spec.attn_global.heads * spec.attn_global.head_dim, spec.attn_window.heads * spec.attn_window.head_dim}
+    if quant.method == "codebook":
+        if quant.block < 1 or any(width % quant.block for width in widths):
+            problems.append(f"model.spec.quant.block: {quant.block} (use a number that divides every input width of the linear layers: {', '.join(map(str, sorted(widths)))})")
+        if quant.words < (2 if quant.signed else 1) or quant.words & (quant.words - 1):
+            problems.append(f"model.spec.quant.words: {quant.words} (use a power of 2, and 2 or more when signed is true)")
+    if quant.act in ("fp4", "nvfp4"):
+        if any(width % 16 for width in widths):
+            problems.append(f"model.spec.quant.act: {quant.act} (every input width of the linear layers must be a multiple of 16: {', '.join(map(str, sorted(widths)))})")
     if problems:
         raise Error("Invalid value in model.spec.", detail="\n".join(problems), hint="Fix the values. config/hybrid.json lists every key with its choices.", code=41)
     return HybridLm(spec)
