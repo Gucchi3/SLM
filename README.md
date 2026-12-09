@@ -18,7 +18,7 @@ uv pip install -r pyproject.toml
 指定したデータを全件取得・使用。未指定のデータは除外。
 
 ```powershell
-python -m tool.data all --tinystories --fineweb_edu --finemath -- cosmopedia --tokenizer_dir .\model\weight\hotaru
+python -m tool.data all --tinystories --fineweb_edu --finemath --cosmopedia --tokenizer_dir .\model\weight\hotaru
 ```
 
 > [!WARNING]

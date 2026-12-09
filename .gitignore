@@ -31,3 +31,6 @@
 # どこにあっても Python のキャッシュは除く
 __pycache__/
 *.py[cod]
+
+# utils: quaver は除く
+/utils/quaver/
